@@ -19,7 +19,7 @@ First-time open-source contributors often succeed in opening a Pull Request, onl
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com
+git clone https://github.com/abhinashbyte04/sosc-challenge-2.git
 cd sosc-challenge-2
 ```
 
