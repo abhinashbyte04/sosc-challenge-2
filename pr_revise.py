@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -509,7 +510,13 @@ def _checklist_items(reviews, general_comments, inline_comments):
         login = reviewer_name(review.get("user"))
         state = review.get("state")
         state_text = str(state).strip() if state else "UNKNOWN"
-        body = _single_line(review.get("body"))
+        raw_body = review.get("body")
+        if not isinstance(raw_body, str):
+            raw_body = ""
+        body = _single_line(raw_body)
+        # Skip empty COMMENTED review wrappers so they do not clutter the checklist.
+        if state_text.upper() == "COMMENTED" and not raw_body.strip():
+            continue
         category = classify_action(body)
         display_text = body or "(no comment text)"
         label = f"{login} (review: {state_text})"
@@ -893,6 +900,347 @@ def run_check():
     return 0
 
 
+AI_MENTOR_INSTRUCTIONS = (
+    "You are a patient, beginner-friendly programming mentor. Explain clearly, "
+    "avoid unnecessary jargon, and give practical step-by-step instructions."
+)
+
+
+def _extract_env_value(raw_value):
+    """Strip whitespace and matching quotes from a .env value."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value.strip()
+
+
+def parse_dotenv_file(path):
+    """Read simple KEY=VALUE lines from a .env file, stripping quotes."""
+    values = {}
+    try:
+        content = pathlib.Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return values
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        values[key] = _extract_env_value(raw_value)
+    return values
+
+
+def _dotenv_candidates():
+    """Return .env paths in the current directory and Git repository root."""
+    candidates = [pathlib.Path.cwd() / ".env"]
+    try:
+        result = _run_git(["rev-parse", "--show-toplevel"])
+    except PrReviseError:
+        result = None
+    if result is not None and result.returncode == 0:
+        root_text = result.stdout.strip()
+        if root_text:
+            root_env = pathlib.Path(root_text) / ".env"
+            current_env = candidates[0]
+            if os.path.abspath(str(root_env)) != os.path.abspath(str(current_env)):
+                candidates.append(root_env)
+    return candidates
+
+
+def load_api_keys():
+    """Load OpenRouter and Gemini keys from environment or local .env files."""
+    openrouter_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+    if not openrouter_key or not gemini_key:
+        for candidate in _dotenv_candidates():
+            values = parse_dotenv_file(candidate)
+            if not openrouter_key:
+                openrouter_key = (values.get("OPENROUTER_API_KEY") or "").strip()
+            if not gemini_key:
+                gemini_key = (values.get("GEMINI_API_KEY") or "").strip()
+            if openrouter_key:
+                break
+
+    return openrouter_key or None, gemini_key or None
+
+
+def build_explanation_prompt(reviews, general_comments, inline_comments):
+    """Build a prompt asking for a beginner-friendly summary and fix steps."""
+    feedback_lines = []
+
+    for review in reviews:
+        login = reviewer_name(review.get("user"))
+        state = review.get("state")
+        state_text = str(state).strip() if state else "UNKNOWN"
+        body = _single_line(review.get("body")) or "(no comment text)"
+        feedback_lines.append(f"- Review decision from {login} [{state_text}]: {body}")
+
+    for comment in general_comments:
+        login = reviewer_name(comment.get("user"))
+        body = _single_line(comment.get("body")) or "(no comment text)"
+        feedback_lines.append(f"- General comment from {login}: {body}")
+
+    for comment in inline_comments:
+        login = reviewer_name(comment.get("user"))
+        path = comment.get("path")
+        path_text = str(path) if path else "(unknown file)"
+        line_number = _inline_line_number(comment)
+        body = _single_line(comment.get("body")) or "(no comment text)"
+        feedback_lines.append(
+            f"- Inline comment from {login} at {path_text}:{line_number}: {body}"
+        )
+
+    if not feedback_lines:
+        feedback_lines.append("- No human maintainer feedback was found.")
+
+    feedback_text = "\n".join(feedback_lines)
+    return (
+        "You are helping a beginner programmer understand feedback on their "
+        "GitHub pull request.\n"
+        "Based only on the maintainer feedback below:\n"
+        "1. Summarize in beginner-friendly language what the maintainer wants changed.\n"
+        "2. Give clear, step-by-step instructions to fix each issue.\n"
+        "3. Mention safe Git habits if relevant, such as pushing new commits to the "
+        "existing PR branch instead of closing the PR.\n"
+        "Do not invent feedback that is not present.\n\n"
+        "Maintainer feedback:\n"
+        f"{feedback_text}"
+    )
+
+
+def _redact_key(text, api_key):
+    """Ensure an API key never appears in an error message."""
+    result = str(text)
+    if api_key:
+        result = result.replace(api_key, "[redacted]")
+    return result
+
+
+def _read_http_error_detail(exc, api_key):
+    """Read and sanitize a short error detail from an HTTPError."""
+    try:
+        raw_body = exc.read()
+    except Exception:
+        return "Unknown error"
+
+    try:
+        if isinstance(raw_body, bytes):
+            body = raw_body.decode("utf-8", errors="replace")
+        else:
+            body = str(raw_body or "")
+    except Exception:
+        return "Unknown error"
+
+    message = body.strip()
+    if message:
+        try:
+            payload = json.loads(message)
+            if isinstance(payload, dict):
+                error_value = payload.get("error")
+                if isinstance(error_value, dict):
+                    message = str(error_value.get("message") or message)
+                elif isinstance(error_value, str):
+                    message = error_value
+                elif isinstance(payload.get("message"), str):
+                    message = payload["message"]
+        except (TypeError, ValueError):
+            pass
+
+    message = _redact_key(message[:300] or "Unknown error", api_key)
+    return message
+
+
+def _post_json(url, payload, headers, api_key, service_name):
+    """POST JSON to an AI endpoint and return the decoded JSON response."""
+    data = json.dumps(payload).encode("utf-8")
+    try:
+        request = urllib.request.Request(
+            url, data=data, headers=headers, method="POST"
+        )
+    except ValueError as exc:
+        raise PrReviseError(
+            f"Could not build the {service_name} request."
+        ) from exc
+
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = _read_http_error_detail(exc, api_key)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        raise PrReviseError(
+            f"{service_name} request failed (HTTP {exc.code}): {detail}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        reason = _redact_key(getattr(exc, "reason", exc), api_key)
+        raise PrReviseError(
+            f"Network error while contacting {service_name}: {reason}"
+        ) from exc
+    except TimeoutError as exc:
+        raise PrReviseError(
+            f"Network error: the request to {service_name} timed out."
+        ) from exc
+    except OSError as exc:
+        raise PrReviseError(
+            f"Network error while contacting {service_name}: "
+            f"{_redact_key(exc, api_key)}"
+        ) from exc
+    except Exception as exc:
+        raise PrReviseError(
+            f"Could not read the {service_name} response: "
+            f"{_redact_key(exc, api_key)}"
+        ) from exc
+
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        return json.loads(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PrReviseError(
+            f"{service_name} returned a response that was not valid JSON."
+        ) from exc
+
+
+def _extract_ai_text(data):
+    """Extract assistant text from an OpenRouter or Gemini response."""
+    if not isinstance(data, dict):
+        raise PrReviseError("The AI service returned an unexpected response.")
+
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        first_choice = choices[0]
+        if isinstance(first_choice, dict):
+            message = first_choice.get("message")
+            if isinstance(message, dict):
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+                if isinstance(content, list):
+                    parts = []
+                    for item in content:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            parts.append(item["text"])
+                        elif isinstance(item, str):
+                            parts.append(item)
+                    text = "\n".join(parts).strip()
+                    if text:
+                        return text
+
+    candidates = data.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        first_candidate = candidates[0]
+        if isinstance(first_candidate, dict):
+            content = first_candidate.get("content")
+            if isinstance(content, dict):
+                parts = content.get("parts")
+                if isinstance(parts, list):
+                    texts = [
+                        part.get("text")
+                        for part in parts
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    ]
+                    text = "\n".join(texts).strip()
+                    if text:
+                        return text
+
+    raise PrReviseError("The AI service returned an empty or unexpected response.")
+
+
+def _ask_openrouter(api_key, prompt):
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    payload = {
+        "model": "openrouter/free",
+        "messages": [
+            {"role": "system", "content": AI_MENTOR_INSTRUCTIONS},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "HTTP-Referer": "https://github.com",
+        "X-Title": "PR Revise",
+    }
+    data = _post_json(url, payload, headers, api_key, "OpenRouter")
+    return _extract_ai_text(data)
+
+
+def get_gemini_model():
+    """Return GEMINI_MODEL from env or .env, defaulting to gemini-3.8-flash."""
+    model = (os.environ.get("GEMINI_MODEL") or "").strip()
+    if model:
+        return model
+    for candidate in _dotenv_candidates():
+        values = parse_dotenv_file(candidate)
+        model = (values.get("GEMINI_MODEL") or "").strip()
+        if model:
+            return model
+    return "gemini-3.8-flash"
+
+
+def _ask_gemini(api_key, prompt):
+    model = get_gemini_model()
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={api_key}"
+    )
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": AI_MENTOR_INSTRUCTIONS}]
+        },
+        "contents": [
+            {"role": "user", "parts": [{"text": prompt}]}
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    data = _post_json(url, payload, headers, api_key, "Gemini")
+    return _extract_ai_text(data)
+
+
+def generate_ai_explanation(
+    reviews, general_comments, inline_comments, openrouter_key, gemini_key
+):
+    prompt = build_explanation_prompt(reviews, general_comments, inline_comments)
+    if openrouter_key:
+        return _ask_openrouter(openrouter_key, prompt)
+    if gemini_key:
+        return _ask_gemini(gemini_key, prompt)
+    raise PrReviseError("No AI API key was found.")
+
+
+def print_missing_api_key_message():
+    print()
+    print("Beginner-Friendly AI Explanation")
+    print("--------------------------------")
+    print("No AI API key was found, so the AI explanation was skipped.")
+    print(
+        "To enable it, add this line to a .env file in the current directory "
+        "or your Git repository root:"
+    )
+    print("  OPENROUTER_API_KEY=your_key")
+    print(
+        "You can also set OPENROUTER_API_KEY in your environment, or use "
+        "GEMINI_API_KEY instead."
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="pr_revise.py",
@@ -909,6 +1257,11 @@ def build_parser():
         "pr_url",
         metavar="PR-URL",
         help="GitHub pull request URL (e.g. https://github.com/owner/repo/pull/123)",
+    )
+    fetch_parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Ask an AI service for a beginner-friendly explanation of the feedback.",
     )
 
     check_parser = subparsers.add_parser(
@@ -943,9 +1296,17 @@ def main(argv=None):
         return 2
 
     token = os.environ.get("GITHUB_TOKEN", "").strip() or None
+    explain = bool(getattr(args, "explain", False))
+    openrouter_key = None
+    gemini_key = None
 
     try:
         owner, repo, pr_number = parse_pr_url(args.pr_url)
+        if explain:
+            openrouter_key, gemini_key = load_api_keys()
+            if not openrouter_key and not gemini_key:
+                print_missing_api_key_message()
+                return 0
         reviews, general_comments, inline_comments = fetch_feedback(
             owner, repo, pr_number, token=token
         )
@@ -969,6 +1330,31 @@ def main(argv=None):
         human_inline,
     )
     sys.stdout.write(output + "\n")
+
+    if explain:
+        try:
+            explanation = generate_ai_explanation(
+                human_reviews,
+                human_general,
+                human_inline,
+                openrouter_key,
+                gemini_key,
+            )
+        except PrReviseError as exc:
+            print(
+                f"Warning: Could not generate the AI explanation: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        except KeyboardInterrupt:
+            print("\nInterrupted.", file=sys.stderr)
+            return 130
+
+        print()
+        print("Beginner-Friendly AI Explanation")
+        print("--------------------------------")
+        print(explanation)
+
     return 0
 
 
