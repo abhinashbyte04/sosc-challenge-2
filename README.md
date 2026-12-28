@@ -26,7 +26,8 @@ cd sosc-challenge-2
 ### 2. Fetch and Organize Review Comments from a Public Pull Request
 Pass any public GitHub Pull Request URL (for example, our live demo PR containing all 5 review scenarios):
 ```bash
-python3 pr_revise.py fetch https://github.com
+python3 pr_revise.py fetch https://github.com/abhinashbyte04/sosc-challenge-2/pull/1
+
 ```
 *(Optional: Set `export GITHUB_TOKEN=your_token` if you hit GitHub's 60 requests/hour unauthenticated rate limit.)*
 
@@ -47,7 +48,8 @@ PR Revise includes an optional `--explain` flag that translates maintainer revie
    ```
 3. Run `fetch` with `--explain`:
    ```bash
-   python3 pr_revise.py fetch https://github.com --explain
+   python3 pr_revise.py fetch https://github.com/abhinashbyte04/sosc-challenge-2/pull/1
+ --explain
    ```
 
 ## Screenshots
