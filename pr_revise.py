@@ -25,6 +25,107 @@ PR_URL_RE = re.compile(
 )
 
 
+CATEGORY_PATTERNS = (
+    (
+        "Resolve Merge Conflict",
+        (
+            r"\bmerge\s+conflicts?\b",
+            r"\bconflicts?\b",
+            r"\bconflict\s+markers?\b",
+            r"\bresolve\s+(?:the\s+|these\s+|any\s+)?conflicts?\b",
+            r"\bconflicted\b",
+        ),
+    ),
+    (
+        "Rebase Branch",
+        (
+            r"\brebas(?:e|ed|ing)\b",
+            r"\bsync(?:hronize|hronise)?\s+(?:your\s+|the\s+)?branch\b",
+            r"\bbring\s+(?:your\s+|the\s+)?branch\s+up\s+to\s+date\b",
+            r"\bupdate\s+(?:your\s+|the\s+)?branch\b",
+            r"\bmerge\s+(?:the\s+)?(?:branch\s+)?(?:main|master|develop|upstream)\b",
+        ),
+    ),
+    (
+        "Add/Update Tests",
+        (
+            r"\btest(?:s|ed|ing)?\b",
+            r"\bunit\s+tests?\b",
+            r"\btest\s+(?:coverage|cases?|suite)\b",
+            r"\b(?:pytest|unittest|vitest|jest)\b",
+        ),
+    ),
+    (
+        "Match Codebase Pattern",
+        (
+            r"\b(?:match|follow|use|keep|adopt|mirror)\b[^.!?\n]{0,45}"
+            r"\b(?:pattern|patterns|convention|conventions|style|codebase|code\s+base|"
+            r"existing\s+code|other\s+(?:files|modules|components|handlers|functions|classes|tests))\b",
+            r"\b(?:consistent|consistency)\b[^.!?\n]{0,45}"
+            r"\b(?:with|naming|style|pattern|codebase|existing|rest)\b",
+            r"\b(?:existing|codebase|code\s+base|project|repo(?:sitory)?)\s+"
+            r"(?:pattern|patterns|convention|conventions|style)\b",
+            r"\bsame\s+(?:pattern|style|approach|way|structure)\s+as\b",
+            r"\bnaming\s+conventions?\b",
+            r"\bcode\s+style\b",
+            r"\bstyle\s+guide\b",
+            r"\blike\s+the\s+other\b",
+            r"\bmatch\s+the\s+(?:codebase|rest|other|project|existing)\b",
+        ),
+    ),
+)
+
+CLAUSE_BREAK_RE = re.compile(r"[.!?;,\n]")
+CONTRAST_WORD_RE = re.compile(
+    r"\b(?:but|however|instead|rather|although|though)\b", re.IGNORECASE
+)
+NEGATION_PREFIX_RE = re.compile(
+    r"(?:^|[\s(])(?:"
+    r"do\s+not|don['\u2019]t|dont|"
+    r"should\s+not|shouldn['\u2019]t|must\s+not|mustn['\u2019]t|"
+    r"cannot|can['\u2019]t|"
+    r"need\s+not|"
+    r"not\s+(?:necessary|required)\s+(?:to|for)|"
+    r"not\s+need\s+to|"
+    r"not\s+to|"
+    r"no\s+need(?:\s+(?:to|for))?|"
+    r"does\s+not\s+need(?:\s+to)?|doesn['\u2019]t\s+need(?:\s+to)?|"
+    r"avoid|skip|without|never"
+    r")"
+    r"(?:\s+(?!(?:and|or|but|then|just|also)\b)[A-Za-z0-9_/'.\u2019-]+){0,5}"
+    r"\s*$",
+    re.IGNORECASE,
+)
+NEGATION_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?:is|are|was|were|will\s+be|would\s+be|should\s+be|can\s+be|"
+    r"may\s+be|seems?|looks?)\s+)?(?:"
+    r"not\s+(?:needed|necessary|required|expected|wanted)|"
+    r"isn['\u2019]t\s+(?:needed|necessary|required)|"
+    r"aren['\u2019]t\s+(?:needed|necessary|required)|"
+    r"will\s+not\s+be\s+(?:needed|necessary|required)|"
+    r"won['\u2019]t\s+be\s+(?:needed|necessary|required)|"
+    r"unnecessary|optional|skipped|omitted|ignored|no\s+need"
+    r")\b",
+    re.IGNORECASE,
+)
+NO_DIRECT_RE = re.compile(
+    r"(?:^|[\s(])no"
+    r"(?:\s+(?!(?:and|or|but)\b)[A-Za-z0-9_/'-]+){0,3}"
+    r"\s*$",
+    re.IGNORECASE,
+)
+NO_NEEDED_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?:is|are|was|were)\s+)?"
+    r"(?:needed|necessary|required|expected|wanted|please)\b",
+    re.IGNORECASE,
+)
+DOUBLE_NEGATION_RE = re.compile(
+    r"(?:don['\u2019]t|do\s+not|never|cannot|can['\u2019]t|should\s+not|"
+    r"shouldn['\u2019]t)\s+(?:skip|avoid|omit|forget|hesitate|fail)\b",
+    re.IGNORECASE,
+)
+
+
 class PrReviseError(Exception):
     """User-facing error raised while parsing or fetching pull request data."""
 
@@ -324,6 +425,120 @@ def _inline_line_number(comment):
     return "?"
 
 
+def _clause_before(text, index):
+    """Return the part of the current clause before index."""
+    prefix = text[:index]
+    last_break = -1
+    for char in ".!?;,\n":
+        position = prefix.rfind(char)
+        if position > last_break:
+            last_break = position
+    if last_break != -1:
+        prefix = prefix[last_break + 1:]
+
+    contrast_matches = list(CONTRAST_WORD_RE.finditer(prefix))
+    if contrast_matches:
+        prefix = prefix[contrast_matches[-1].end():]
+    return prefix
+
+
+def _clause_after(text, index):
+    """Return the part of the current clause after index."""
+    suffix = text[index:]
+    break_match = CLAUSE_BREAK_RE.search(suffix)
+    if break_match:
+        suffix = suffix[:break_match.start()]
+    contrast_match = CONTRAST_WORD_RE.search(suffix)
+    if contrast_match:
+        suffix = suffix[:contrast_match.start()]
+    return suffix
+
+
+def _is_negated_mention(text, start, end, category):
+    """Return True when a keyword mention is negated in its local clause."""
+    prefix = _clause_before(text, start)
+    suffix = _clause_after(text, end)
+
+    if DOUBLE_NEGATION_RE.search(prefix):
+        return False
+
+    if NEGATION_PREFIX_RE.search(prefix):
+        return True
+
+    if NEGATION_SUFFIX_RE.search(suffix):
+        return True
+
+    if NO_DIRECT_RE.search(prefix):
+        if category in ("Rebase Branch", "Resolve Merge Conflict"):
+            return True
+        if NO_NEEDED_SUFFIX_RE.search(suffix):
+            return True
+
+    return False
+
+
+def classify_action(text):
+    """Pick a beginner-friendly action category for feedback text."""
+    if not isinstance(text, str) or not text.strip():
+        return "Update Code/Docs"
+
+    for category, patterns in CATEGORY_PATTERNS:
+        for pattern in patterns:
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                if not _is_negated_mention(
+                    text, match.start(), match.end(), category
+                ):
+                    return category
+
+    return "Update Code/Docs"
+
+
+def _single_line(text):
+    """Collapse whitespace so a checklist item stays readable on one line."""
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _checklist_items(reviews, general_comments, inline_comments):
+    """Turn every human review and comment into a numbered checklist item."""
+    entries = []
+
+    for review in reviews:
+        login = reviewer_name(review.get("user"))
+        state = review.get("state")
+        state_text = str(state).strip() if state else "UNKNOWN"
+        body = _single_line(review.get("body"))
+        category = classify_action(body)
+        display_text = body or "(no comment text)"
+        label = f"{login} (review: {state_text})"
+        entries.append((category, label, display_text))
+
+    for comment in general_comments:
+        login = reviewer_name(comment.get("user"))
+        body = _single_line(comment.get("body"))
+        category = classify_action(body)
+        display_text = body or "(no comment text)"
+        label = f"{login} (general comment)"
+        entries.append((category, label, display_text))
+
+    for comment in inline_comments:
+        login = reviewer_name(comment.get("user"))
+        body = _single_line(comment.get("body"))
+        category = classify_action(body)
+        display_text = body or "(no comment text)"
+        path = comment.get("path")
+        path_text = str(path) if path else "(unknown file)"
+        line_number = _inline_line_number(comment)
+        label = f"{login} ({path_text}:{line_number})"
+        entries.append((category, label, display_text))
+
+    checklist = []
+    for number, (category, label, display_text) in enumerate(entries, start=1):
+        checklist.append(f"[ ] {number}. [{category}] {label} - {display_text}")
+    return checklist
+
+
 def render_feedback(owner, repo, pr_number, reviews, general_comments, inline_comments):
     """Build the grouped, human-readable output for a pull request."""
     lines = [f"PR Revise: {owner}/{repo} #{pr_number}", ""]
@@ -364,6 +579,35 @@ def render_feedback(owner, repo, pr_number, reviews, general_comments, inline_co
             line_number = _inline_line_number(comment)
             lines.append(f"- {path_text}:{line_number} - {login}")
             lines.extend(_format_body(comment.get("body")))
+
+    lines.append("")
+    checklist_heading = "Actionable Correction Checklist & PR Update Guide"
+    lines.append(checklist_heading)
+    lines.append("=" * len(checklist_heading))
+    checklist = _checklist_items(
+        reviews=reviews,
+        general_comments=general_comments,
+        inline_comments=inline_comments,
+    )
+    if checklist:
+        lines.extend(checklist)
+    else:
+        lines.append("No human feedback items to add to the checklist.")
+
+    lines.append("")
+    lines.append("Safe PR Update Reminder")
+    lines.append("-" * len("Safe PR Update Reminder"))
+    lines.append(
+        "Commit your changes to your existing PR branch and push them with:"
+    )
+    lines.append("  git push origin <your-branch>")
+    lines.append(
+        "Pushing new commits to your existing branch automatically updates the "
+        "open Pull Request."
+    )
+    lines.append(
+        "Do not close the Pull Request or open a duplicate PR to submit your updates."
+    )
 
     return "\n".join(lines)
 
