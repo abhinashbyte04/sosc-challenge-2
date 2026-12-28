@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""PR Revise - Stage 1: fetch human review feedback from a GitHub pull request."""
+"""PR Revise - fetch GitHub PR feedback and safely inspect a local Git repo."""
 
 import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -612,10 +613,290 @@ def render_feedback(owner, repo, pr_number, reviews, general_comments, inline_co
     return "\n".join(lines)
 
 
+def _run_git(args, cwd=None):
+    """Run a read-only Git command and return its CompletedProcess."""
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        return subprocess.run(
+            ["git"] + list(args),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise PrReviseError(
+            "Git is not installed or not available on your PATH.\n"
+            "Install Git and make sure the 'git' command works, then try again."
+        ) from exc
+    except OSError as exc:
+        raise PrReviseError(f"Could not run Git: {exc}") from exc
+
+
+def resolve_git_repository():
+    """Return (repo_root, absolute_git_dir) for the current directory."""
+    top_result = _run_git(["rev-parse", "--show-toplevel"])
+    if top_result.returncode != 0:
+        error_text = (top_result.stderr or "").strip()
+        if "not a git repository" in error_text.lower():
+            raise PrReviseError(
+                "This folder is not inside a Git repository.\n"
+                "Change into your cloned repository folder (for example with 'cd') "
+                "and run 'python3 pr_revise.py check' again."
+            )
+        raise PrReviseError(
+            "Could not inspect the local Git repository.\n"
+            f"Git said: {error_text or 'git rev-parse --show-toplevel failed'}"
+        )
+
+    repo_root = top_result.stdout.strip()
+    if not repo_root:
+        raise PrReviseError(
+            "Could not determine the Git repository root. "
+            "Make sure you are inside a valid Git working tree."
+        )
+    repo_root = os.path.abspath(repo_root)
+
+    git_dir_result = _run_git(["rev-parse", "--git-dir"], cwd=repo_root)
+    if git_dir_result.returncode != 0:
+        error_text = (git_dir_result.stderr or "").strip()
+        raise PrReviseError(
+            "Could not determine the Git directory for this repository.\n"
+            f"Git said: {error_text or 'git rev-parse --git-dir failed'}"
+        )
+
+    git_dir_raw = git_dir_result.stdout.strip()
+    if not git_dir_raw:
+        raise PrReviseError("Git returned an empty path for --git-dir.")
+    if os.path.isabs(git_dir_raw):
+        git_dir = os.path.normpath(git_dir_raw)
+    else:
+        git_dir = os.path.normpath(os.path.join(repo_root, git_dir_raw))
+
+    return repo_root, git_dir
+
+
+def list_repo_text_candidates(repo_root):
+    """List tracked files plus untracked, non-ignored files from the repo root."""
+    paths = []
+    seen = set()
+    commands = (
+        ["ls-files", "-z", "--cached"],
+        ["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    for command in commands:
+        result = _run_git(command, cwd=repo_root)
+        if result.returncode != 0:
+            continue
+        for relative_path in result.stdout.split("\0"):
+            if not relative_path or relative_path in seen:
+                continue
+            seen.add(relative_path)
+            paths.append(relative_path)
+    return paths
+
+
+def find_conflict_markers(repo_root, relative_paths):
+    """Return [(relative_path, line_number)] for lines starting with <<<<<<<."""
+    markers = []
+    for relative_path in relative_paths:
+        full_path = os.path.join(repo_root, relative_path)
+        if not os.path.isfile(full_path):
+            continue
+        try:
+            with open(full_path, "rb") as handle:
+                first_chunk = handle.read(8192)
+                if b"\x00" in first_chunk:
+                    continue
+                handle.seek(0)
+                for line_number, line in enumerate(handle, start=1):
+                    if line.startswith(b"<<<<<<<"):
+                        markers.append((relative_path, line_number))
+        except (OSError, ValueError):
+            continue
+    return markers
+
+
+def run_check():
+    """Safely inspect the local Git repository without changing anything."""
+    repo_root, git_dir = resolve_git_repository()
+
+    title = "PR Revise - Local Repository Check"
+    print(title)
+    print("=" * len(title))
+    print(f"Repository root: {repo_root}")
+    print(f"Git directory: {git_dir}")
+    print()
+
+    summary = [(True, f"Inside a Git repository: {repo_root}")]
+
+    # Current branch and backup reminder.
+    print("Current Branch")
+    print("--------------")
+    branch_result = _run_git(["branch", "--show-current"], cwd=repo_root)
+    if branch_result.returncode != 0:
+        branch = ""
+        branch_known = False
+        print("Branch: (could not be determined)")
+        print("Warning: Could not read the current branch with 'git branch --show-current'.")
+        summary.append((False, "Current branch could not be determined"))
+    else:
+        branch_known = True
+        branch = branch_result.stdout.strip()
+        if not branch:
+            print("Branch: detached HEAD (not on any branch)")
+            print(
+                "Warning: You are in detached HEAD state. Switch to (or create) a "
+                "branch before making changes."
+            )
+            summary.append(
+                (False, "Detached HEAD - switch to a branch before making changes")
+            )
+        elif branch in ("main", "master"):
+            print(f"Branch: {branch}")
+            print(
+                f"Warning: You are on the '{branch}' branch. Consider making a "
+                "feature branch for your changes."
+            )
+            summary.append(
+                (False, f"On '{branch}' branch - consider using a feature branch")
+            )
+        else:
+            print(f"Branch: {branch}")
+            summary.append((True, f"Current branch: {branch}"))
+
+    print(
+        "Backup reminder: before rebasing, create a local backup branch: "
+        "git branch backup-<branch>"
+    )
+    if branch_known and branch:
+        print(f"  For your current branch: git branch backup-{branch}")
+    summary.append(
+        (False, "Create a local backup branch before rebasing: git branch backup-<branch>")
+    )
+    print()
+
+    # Remotes and upstream warning.
+    print("Configured Remotes")
+    print("------------------")
+    remotes_result = _run_git(["remote", "-v"], cwd=repo_root)
+    remote_names = set()
+    if remotes_result.returncode != 0:
+        print("Warning: Could not list configured remotes.")
+        summary.append((False, "Could not list configured remotes"))
+    else:
+        remote_lines = [
+            line for line in remotes_result.stdout.splitlines() if line.strip()
+        ]
+        if not remote_lines:
+            print("No remotes configured.")
+            summary.append((False, "No remotes configured"))
+        else:
+            for line in remote_lines:
+                print(f"  {line}")
+                parts = line.split()
+                if parts:
+                    remote_names.add(parts[0])
+            summary.append(
+                (True, f"Remotes configured: {', '.join(sorted(remote_names))}")
+            )
+
+        if "upstream" not in remote_names:
+            print(
+                "Warning: No 'upstream' remote is configured. Add it with:"
+            )
+            print("  git remote add upstream <upstream-repository-url>")
+            summary.append(
+                (
+                    False,
+                    "Add missing 'upstream' remote: "
+                    "git remote add upstream <upstream-repository-url>",
+                )
+            )
+        else:
+            print("Upstream remote: configured.")
+            summary.append((True, "Upstream remote is configured"))
+    if remotes_result.returncode != 0:
+        print("Warning: No 'upstream' remote is configured. Add it with:")
+        print("  git remote add upstream <upstream-repository-url>")
+        summary.append(
+            (
+                False,
+                "Add missing 'upstream' remote: "
+                "git remote add upstream <upstream-repository-url>",
+            )
+        )
+    print()
+
+    # Unfinished rebase or merge detection inside the actual Git directory.
+    print("Unfinished Git Operations")
+    print("-------------------------")
+    rebase_merge_path = os.path.join(git_dir, "rebase-merge")
+    rebase_apply_path = os.path.join(git_dir, "rebase-apply")
+    merge_head_path = os.path.join(git_dir, "MERGE_HEAD")
+    rebase_in_progress = os.path.exists(rebase_merge_path) or os.path.exists(
+        rebase_apply_path
+    )
+    merge_in_progress = os.path.exists(merge_head_path)
+
+    if not rebase_in_progress and not merge_in_progress:
+        print("No unfinished rebase or merge detected.")
+        summary.append((True, "No unfinished rebase or merge in progress"))
+    else:
+        if rebase_in_progress:
+            print("Warning: An unfinished rebase is in progress.")
+            print("If you are stuck, you can safely abort it with: git rebase --abort")
+            summary.append(
+                (False, "Unfinished rebase - abort safely with: git rebase --abort")
+            )
+        if merge_in_progress:
+            print("Warning: An unfinished merge is in progress.")
+            print("If you are stuck, you can safely abort it with: git merge --abort")
+            summary.append(
+                (False, "Unfinished merge - abort safely with: git merge --abort")
+            )
+    print()
+
+    # Conflict marker scan in tracked and modified/untracked text files.
+    print("Merge Conflict Markers")
+    print("----------------------")
+    candidates = list_repo_text_candidates(repo_root)
+    markers = find_conflict_markers(repo_root, candidates)
+    if not markers:
+        print("No merge conflict markers found.")
+        summary.append((True, "No merge conflict markers found"))
+    else:
+        print(
+            f"Warning: Found {len(markers)} merge conflict marker(s). "
+            "Resolve these files before pushing:"
+        )
+        for relative_path, line_number in markers:
+            print(f"  {relative_path}:{line_number}")
+        summary.append(
+            (
+                False,
+                f"Resolve {len(markers)} merge conflict marker(s) in tracked/modified files",
+            )
+        )
+    print()
+
+    # Final summary checklist.
+    print("Summary Checklist")
+    print("-----------------")
+    for passed, text in summary:
+        mark = "x" if passed else " "
+        print(f"[{mark}] {text}")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="pr_revise.py",
-        description="Fetch and display human review feedback from a GitHub pull request.",
+        description="Fetch PR feedback and safely inspect a local Git repository.",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
@@ -630,12 +911,32 @@ def build_parser():
         help="GitHub pull request URL (e.g. https://github.com/owner/repo/pull/123)",
     )
 
+    check_parser = subparsers.add_parser(
+        "check",
+        help="Safely inspect the local Git repository (read-only).",
+        description=(
+            "Inspect the local Git repository for branch, remote, unfinished "
+            "operation, and merge conflict issues without changing any files."
+        ),
+    )
+    check_parser.set_defaults(command="check")
+
     return parser
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "check":
+        try:
+            return run_check()
+        except PrReviseError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\nInterrupted.", file=sys.stderr)
+            return 130
 
     if args.command != "fetch":
         parser.print_help()
